@@ -73,3 +73,73 @@ describe("IndexerService", () => {
     ).resolves.toBe(3n);
   });
 });
+
+describe("IndexerService run ordering", () => {
+  function buildService(overrides: {
+    prisma: Record<string, unknown>;
+    client: Record<string, unknown>;
+  }) {
+    const configStub = {
+      chainId: 1,
+      confirmations: 6,
+      reorgBuffer: 100,
+      shastaStartBlock: undefined,
+      indexerLogRangeLimit: undefined,
+      indexerChunkSize: 2000,
+      indexerLockTtlSeconds: 600,
+      indexerMaxRuntimeSeconds: undefined,
+      statsLookbackDays: 90
+    };
+    const chainStub = { getClient: jest.fn().mockReturnValue(overrides.client) };
+    return new IndexerService(
+      overrides.prisma as unknown as PrismaService,
+      chainStub as unknown as ChainService,
+      configStub as unknown as AppConfigService,
+      classifierStub,
+      { refreshDailyStats: jest.fn() } as unknown as StatsService
+    );
+  }
+
+  it("skips the fork-block search when an indexing cursor already exists", async () => {
+    const getBlock = jest.fn();
+    const service = buildService({
+      prisma: {
+        shastaIndexingState: {
+          findUnique: jest.fn().mockResolvedValue({ lastProcessedBlock: 1000n })
+        },
+        // Lock held by another run: runIndexing returns "skipped" right after.
+        $queryRaw: jest.fn().mockResolvedValue([])
+      },
+      client: { getBlockNumber: jest.fn().mockResolvedValue(1006n), getBlock }
+    });
+
+    const result = await service.runIndexing();
+
+    expect(result.status).toBe("skipped");
+    expect(result.fromBlock).toBe("1000");
+    expect(getBlock).not.toHaveBeenCalled();
+  });
+
+  it("does not roll back a range when fetching its logs fails", async () => {
+    const updateMany = jest.fn();
+    const deleteMany = jest.fn();
+    const findMany = jest.fn().mockResolvedValue([]);
+    const service = buildService({
+      prisma: { shastaProposal: { findMany, updateMany, deleteMany } },
+      client: {}
+    });
+    (service as unknown as { fetchLogsWithTiming: jest.Mock }).fetchLogsWithTiming = jest
+      .fn()
+      .mockRejectedValue(new Error("rpc down"));
+
+    await expect(
+      (
+        service as unknown as {
+          processRange: (fromBlock: bigint, toBlock: bigint) => Promise<number>;
+        }
+      ).processRange(900n, 1000n)
+    ).rejects.toThrow("rpc down");
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(deleteMany).not.toHaveBeenCalled();
+  });
+});

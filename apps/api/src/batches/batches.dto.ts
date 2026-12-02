@@ -1,5 +1,15 @@
 import { Transform } from "class-transformer";
-import { IsBoolean, IsISO8601, IsIn, IsInt, IsOptional, Min } from "class-validator";
+import {
+  IsBoolean,
+  IsISO8601,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min
+} from "class-validator";
 import {
   BatchDateField,
   BatchProofType,
@@ -13,6 +23,10 @@ const proofSystemValues: ProofSystem[] = ["TEE", "SP1", "RISC0"];
 const teeVerifierValues: TeeVerifier[] = ["SGX_GETH", "TDX_GETH", "SGX_RETH"];
 const proofTypeValues: BatchProofType[] = ["all", "zk", "non-zk"];
 const dateFieldValues: BatchDateField[] = ["proposedAt", "provenAt"];
+// Bounds keep OFFSET scans and BigInt parsing cheap; real UI values are far below these.
+const MAX_PAGE = 10_000;
+const MAX_PAGE_SIZE = 100;
+const MAX_SEARCH_LENGTH = 80;
 
 const toBoolean = ({ value }: { value: unknown }) => {
   if (value === "true" || value === true) {
@@ -62,6 +76,8 @@ export class BatchesQueryDto {
   contested?: boolean;
 
   @IsOptional()
+  @IsString()
+  @MaxLength(MAX_SEARCH_LENGTH)
   search?: string;
 
   @IsOptional()
@@ -76,11 +92,13 @@ export class BatchesQueryDto {
   @Transform(({ value }) => (value ? Number(value) : undefined))
   @IsInt()
   @Min(1)
+  @Max(MAX_PAGE)
   page?: number;
 
   @IsOptional()
   @Transform(({ value }) => (value ? Number(value) : undefined))
   @IsInt()
   @Min(1)
+  @Max(MAX_PAGE_SIZE)
   pageSize?: number;
 }

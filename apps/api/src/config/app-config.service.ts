@@ -26,7 +26,8 @@ const EnvSchema = z
     INDEXER_LOG_RANGE_LIMIT: optionalNumber(),
     INDEXER_LOCK_TTL_SECONDS: z.coerce.number().default(600),
     INDEXER_MAX_RUNTIME_SECONDS: optionalNumber(),
-    L1_EXPLORER_BASE_URL: optionalString()
+    L1_EXPLORER_BASE_URL: optionalString(),
+    CRON_SECRET: optionalString()
   })
   .refine((config) => Boolean(config.SHASTA_INBOX_ADDRESS ?? config.TAIKO_INBOX_ADDRESS), {
     message: "SHASTA_INBOX_ADDRESS or TAIKO_INBOX_ADDRESS is required"
@@ -96,5 +97,9 @@ export class AppConfigService {
 
   get explorerBaseUrl(): string | undefined {
     return this.config.L1_EXPLORER_BASE_URL;
+  }
+
+  get cronSecret(): string | undefined {
+    return this.config.CRON_SECRET;
   }
 }

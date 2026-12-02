@@ -1,7 +1,9 @@
-import { Controller, Get, Post } from "@nestjs/common";
+import { Controller, Get, Post, UseGuards } from "@nestjs/common";
 import { IndexerService } from "./indexer.service";
+import { CronAuthGuard } from "./cron-auth.guard";
 
 @Controller("admin")
+@UseGuards(CronAuthGuard)
 export class IndexerController {
   constructor(private readonly indexer: IndexerService) {}
 

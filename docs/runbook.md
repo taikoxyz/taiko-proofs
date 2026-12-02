@@ -22,6 +22,7 @@
 ## Indexing
 - One-off indexer run: `pnpm --filter @taikoproofs/api indexer`
 - Vercel cron will call `GET /admin/index` every 10 minutes.
+- `/admin/index` requires `Authorization: Bearer <CRON_SECRET>`. Set `CRON_SECRET` on the API Vercel project (Vercel Cron sends it automatically). Without it the endpoint rejects every request, so indexing stops.
 - Live indexing is Shasta-only from the fork at `2026-04-02 13:15:00 UTC`.
 - If `SHASTA_START_BLOCK` is unset, a fresh database derives the first block at or after `2026-04-02 13:15:00 UTC` automatically.
 - Pacaya data is archived in the existing `batches` / `batch_proofs` tables for display and history only.

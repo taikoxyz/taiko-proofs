@@ -68,7 +68,10 @@ export class IndexerService {
         ? latestBlock - BigInt(this.config.confirmations)
         : latestBlock;
 
-    const startBlock = await this.resolveStartBlock(safeBlock);
+    // Only derive the fork start block on a fresh database: the binary search costs ~25 RPC calls
+    // and would otherwise run on every trigger, before the lock is taken.
+    const existingCursor = await this.getLastProcessedBlock();
+    const startBlock = existingCursor ?? (await this.resolveStartBlock(safeBlock));
     const lock = await this.acquireIndexingLock(startBlock);
     if (!lock) {
       this.logger.warn("Indexing already running; skipping this run.");
@@ -174,6 +177,12 @@ export class IndexerService {
   }
 
   private async processRange(fromBlock: bigint, toBlock: bigint): Promise<number> {
+    // Fetch replacement logs before touching the database, so an RPC failure here leaves the
+    // existing rows in place instead of a wiped range.
+    const client = this.chain.getClient();
+    const proposedLogs = await this.fetchLogsWithTiming("Proposed", proposedEvent, fromBlock, toBlock);
+    const provedLogs = await this.fetchLogsWithTiming("Proved", provedEvent, fromBlock, toBlock);
+
     const rollbackStartedAt = Date.now();
     const rollbackStats = await this.rollbackRange(fromBlock, toBlock);
     this.logger.log(
@@ -181,10 +190,6 @@ export class IndexerService {
         rollbackStartedAt
       )}.`
     );
-
-    const client = this.chain.getClient();
-    const proposedLogs = await this.fetchLogsWithTiming("Proposed", proposedEvent, fromBlock, toBlock);
-    const provedLogs = await this.fetchLogsWithTiming("Proved", provedEvent, fromBlock, toBlock);
     const blockTimestampCache = new Map<string, Date>();
 
     const getBlockTimestamp = async (blockNumber: bigint) => {
@@ -695,6 +700,15 @@ export class IndexerService {
 
   private async sleep(ms: number) {
     await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async getLastProcessedBlock(): Promise<bigint | null> {
+    const state = await this.prisma.shastaIndexingState.findUnique({
+      where: { chainId: this.config.chainId },
+      select: { lastProcessedBlock: true }
+    });
+
+    return state?.lastProcessedBlock ?? null;
   }
 
   private async acquireIndexingLock(
