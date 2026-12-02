@@ -101,8 +101,13 @@ export class IndexerService {
 
     // Only derive the fork start block on a fresh database: the binary search costs ~25 RPC calls
     // and would otherwise run on every trigger, before the lock is taken.
+    // A cursor at or below the reorg buffer (e.g. an operator reset to 0 to re-index) falls back
+    // to the fork block, as before, instead of scanning from genesis.
     const existingCursor = await this.getLastProcessedBlock();
-    const startBlock = existingCursor ?? (await this.resolveStartBlock(safeBlock));
+    const startBlock =
+      existingCursor !== null && existingCursor > BigInt(this.config.reorgBuffer)
+        ? existingCursor
+        : await this.resolveStartBlock(safeBlock);
     const lock = await this.acquireIndexingLock(startBlock);
     if (!lock) {
       this.logger.warn("Indexing already running; skipping this run.");
@@ -514,10 +519,6 @@ export class IndexerService {
 
   private async writeProof(tx: Prisma.TransactionClient, proof: PreparedProof) {
     const { proposalId, transitionProposedAt, transitionProposer, ...proofFields } = proof;
-    const existing = await tx.shastaProposal.findUnique({
-      where: { proposalId },
-      select: { proposer: true, parentProposalHash: true }
-    });
     const verifiedFields = {
       ...proofFields,
       verifiedAt: proof.provenAt,
@@ -534,8 +535,9 @@ export class IndexerService {
         proposedAt: transitionProposedAt,
         proposedBlock: proof.provenBlock,
         proposedTxHash: null,
-        proposer: existing?.proposer ?? transitionProposer,
-        parentProposalHash: existing?.parentProposalHash ?? null,
+        // Only reached when no Proposed row exists, so the transition is the only source.
+        proposer: transitionProposer,
+        parentProposalHash: null,
         ...verifiedFields
       },
       update: {

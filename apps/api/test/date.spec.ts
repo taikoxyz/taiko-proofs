@@ -31,6 +31,20 @@ describe("parseDateRange", () => {
 
   it("rejects start after end", () => {
     expect(() => parseDateRange("2026-12-02", "2026-11-01")).toThrow(BadRequestException);
+    expect(() => parseDateRange("2026-12-02T12:00:00Z", "2026-12-02T11:00:00Z")).toThrow(
+      BadRequestException
+    );
+  });
+
+  it("treats a date-only end as covering that whole day", () => {
+    expect(() => parseDateRange("2026-12-01T12:00:00Z", "2026-12-01")).not.toThrow();
+    expect(() => parseDateRange("2026-12-02T00:00:01Z", "2026-12-01")).toThrow(BadRequestException);
+  });
+
+  it("accepts a start earlier today when end is omitted", () => {
+    const start = new Date();
+    start.setUTCHours(0, 0, 0, 0);
+    expect(() => parseDateRange(start.toISOString())).not.toThrow();
   });
 
   it("rejects dates that do not parse", () => {

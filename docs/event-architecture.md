@@ -125,10 +125,18 @@ For every proposal in the newly finalized range `firstNewProposalId..lastProposa
 ## Reorg Strategy
 
 - Rewind `reorgBuffer` blocks on every run.
-- For `shasta_proposals` with `proven_block` inside the rewind window:
-  - clear proof/finalization fields and return them to `status = proposed`
-- For `shasta_proposals` with `proposed_block` inside the rewind window:
-  - delete the row entirely
+- Each chunk is processed in two phases:
+  1. **Prepare (RPC only):** fetch `Proposed` and `Proved` logs, block timestamps, proof
+     transactions and proof classification. Nothing is written, so an RPC failure leaves the
+     existing rows untouched.
+  2. **Rewrite (one DB transaction):** inside a single Prisma transaction,
+     - clear proof/finalization fields of `shasta_proposals` whose `proven_block` is in the
+       chunk and return them to `status = proposed`,
+     - delete `shasta_proposals` whose `proposed_block` is in the chunk,
+     - upsert the prepared proposals, then the prepared proofs.
+  A failure anywhere in the transaction rolls the whole chunk back.
+- The checkpoint advances only after the chunk commits, so a failed chunk is retried on the
+  next run.
 
 ## Stats
 

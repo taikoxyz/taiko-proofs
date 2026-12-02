@@ -80,8 +80,10 @@ describe("IndexerService run ordering", () => {
   function buildService(overrides: {
     prisma: Record<string, unknown>;
     client: Record<string, unknown>;
+    config?: Record<string, unknown>;
   }) {
     const configStub = {
+      ...{
       chainId: 1,
       confirmations: 6,
       reorgBuffer: 100,
@@ -91,6 +93,8 @@ describe("IndexerService run ordering", () => {
       indexerLockTtlSeconds: 600,
       indexerMaxRuntimeSeconds: undefined,
       statsLookbackDays: 90
+      },
+      ...overrides.config
     };
     const chainStub = { getClient: jest.fn().mockReturnValue(overrides.client) };
     return new IndexerService(
@@ -122,12 +126,27 @@ describe("IndexerService run ordering", () => {
     expect(getBlock).not.toHaveBeenCalled();
   });
 
-  it("does not roll back a range when fetching its logs fails", async () => {
-    const updateMany = jest.fn();
-    const deleteMany = jest.fn();
-    const findMany = jest.fn().mockResolvedValue([]);
+  it("falls back to the fork start block when the cursor was reset to 0", async () => {
     const service = buildService({
-      prisma: { shastaProposal: { findMany, updateMany, deleteMany } },
+      prisma: {
+        shastaIndexingState: {
+          findUnique: jest.fn().mockResolvedValue({ lastProcessedBlock: 0n })
+        },
+        $queryRaw: jest.fn().mockResolvedValue([])
+      },
+      client: { getBlockNumber: jest.fn().mockResolvedValue(1006n) },
+      config: { shastaStartBlock: 500 }
+    });
+
+    const result = await service.runIndexing();
+
+    expect(result.fromBlock).toBe("500");
+  });
+
+  it("does not roll back a range when fetching its logs fails", async () => {
+    const $transaction = jest.fn();
+    const service = buildService({
+      prisma: { $transaction },
       client: {}
     });
     (service as unknown as { fetchLogsWithTiming: jest.Mock }).fetchLogsWithTiming = jest
@@ -141,8 +160,7 @@ describe("IndexerService run ordering", () => {
         }
       ).processRange(900n, 1000n)
     ).rejects.toThrow("rpc down");
-    expect(updateMany).not.toHaveBeenCalled();
-    expect(deleteMany).not.toHaveBeenCalled();
+    expect($transaction).not.toHaveBeenCalled();
   });
 
   type RangeProcessor = {
@@ -216,7 +234,6 @@ describe("IndexerService run ordering", () => {
       shastaProposal: {
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
         deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
-        findUnique: jest.fn().mockResolvedValue(null),
         upsert: jest.fn().mockResolvedValue({})
       }
     };
@@ -224,9 +241,8 @@ describe("IndexerService run ordering", () => {
 
   it("does not touch the database when a per-log RPC call fails after the logs were fetched", async () => {
     const $transaction = jest.fn();
-    const shastaProposal = { updateMany: jest.fn(), deleteMany: jest.fn(), upsert: jest.fn() };
     const service = buildService({
-      prisma: { $transaction, shastaProposal },
+      prisma: { $transaction },
       client: {
         getBlock: jest.fn().mockResolvedValue({ timestamp: 1775135700n }),
         getTransaction: jest.fn().mockRejectedValue(new Error("getTransaction failed"))
@@ -238,9 +254,6 @@ describe("IndexerService run ordering", () => {
       (service as unknown as RangeProcessor).processRange(900n, 1000n)
     ).rejects.toThrow("getTransaction failed");
     expect($transaction).not.toHaveBeenCalled();
-    expect(shastaProposal.updateMany).not.toHaveBeenCalled();
-    expect(shastaProposal.deleteMany).not.toHaveBeenCalled();
-    expect(shastaProposal.upsert).not.toHaveBeenCalled();
   });
 
   it("rolls back and rewrites the range inside one transaction", async () => {

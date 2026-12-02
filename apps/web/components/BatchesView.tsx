@@ -498,6 +498,7 @@ export default function BatchesView({ range }: BatchesViewProps) {
           </div>
           <input
             type="text"
+            maxLength={80}
             value={search}
             onChange={(event) => {
               setSearch(event.target.value);

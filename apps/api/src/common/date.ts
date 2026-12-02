@@ -41,7 +41,10 @@ export function parseDateRange(
   const rawStart = start ? parseDate(start, "start") : addDays(endDate, -defaultDays);
   const startDate = startIsDateOnly ? startOfUtcDay(rawStart) : rawStart;
 
-  if (startDate.getTime() > endDate.getTime()) {
+  // A date-only (or omitted) end covers that whole day, as the services query it
+  // (endBoundary = end + 1 day), so a start later that same day is still valid.
+  const effectiveEnd = endIsDateOnly ? addDays(endDate, 1) : endDate;
+  if (startDate.getTime() > effectiveEnd.getTime()) {
     throw new BadRequestException("start must not be after end");
   }
 
