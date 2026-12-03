@@ -130,8 +130,10 @@ Chunking:
 - `GET /batches?status&system&search&start&end&page&pageSize`
 - `GET /batches/:protocol/:batchId`
 - `GET /batches/:batchId`
-- `POST /admin/index` (cron trigger)
-- `GET /admin/index` (cron trigger)
+- `GET /admin/index` (cron trigger; requires `Authorization: Bearer $CRON_SECRET`)
+- `POST /admin/index` (manual trigger; same auth)
+
+Date-range endpoints reject ranges where `start` is after `end` or the span exceeds 731 days.
 
 Responses are JSON and include `range` metadata plus arrays for chart series.
 
@@ -158,7 +160,7 @@ taikoproofs/
 - Two Vercel projects (monorepo):
   - `apps/web` (Next.js)
   - `apps/api` (NestJS serverless)
-- Vercel Cron hits `POST /admin/index` on the API.
+- Vercel Cron hits `GET /admin/index` on the API, sending `CRON_SECRET` as a Bearer token.
 - Environment variables set in Vercel for DB + RPC + contract address.
 
 ## Environment Variables
@@ -172,6 +174,7 @@ Backend (`apps/api`):
 - `REORG_BUFFER` (default 100)
 - `STATS_LOOKBACK_DAYS` (default 90)
 - `L1_EXPLORER_BASE_URL`
+- `CRON_SECRET` (required in production; Vercel Cron sends it as a Bearer token)
 
 Frontend (`apps/web`):
 - `NEXT_PUBLIC_API_BASE_URL`

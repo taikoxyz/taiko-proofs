@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { subDays } from "date-fns";
 import useSWR from "swr";
-import RangePicker, { RangePreset, resolveRange } from "./RangePicker";
+import RangePicker, { RangePreset, resolveRange, validateCustomRange } from "./RangePicker";
 import StatsView from "./StatsView";
 import BatchesView from "./BatchesView";
 import clsx from "clsx";
@@ -52,6 +52,10 @@ export default function Dashboard() {
     [preset, customStart, customEnd, anchorDate]
   );
 
+  // Invalid custom ranges are rejected by the API with a 400; catch them here instead of
+  // leaving the views on loading placeholders.
+  const rangeError = preset === "custom" ? validateCustomRange(customStart, customEnd) : null;
+
   const setActiveTab = (nextTab: TabId) => {
     const params = new URLSearchParams(searchParams.toString());
     if (nextTab === "batches") {
@@ -96,6 +100,7 @@ export default function Dashboard() {
                 preset={preset}
                 customStart={customStart}
                 customEnd={customEnd}
+                error={rangeError}
                 onPresetChange={setPreset}
                 onCustomStartChange={setCustomStart}
                 onCustomEndChange={setCustomEnd}
@@ -123,7 +128,11 @@ export default function Dashboard() {
       </header>
 
       <main className="mx-auto mt-10 max-w-6xl">
-        {activeTab === "stats" ? (
+        {rangeError ? (
+          <div className="card text-sm text-white/70">
+            Adjust the custom range to load data: {rangeError}
+          </div>
+        ) : activeTab === "stats" ? (
           <StatsView range={range} />
         ) : (
           <BatchesView range={range} />

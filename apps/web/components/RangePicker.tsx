@@ -6,10 +6,15 @@ import { formatUtcDate } from "../lib/date";
 
 export type RangePreset = "1" | "7" | "30" | "90" | "custom";
 
+/** Mirrors the API's MAX_RANGE_DAYS (apps/api/src/common/date.ts); wider ranges get a 400. */
+export const MAX_RANGE_DAYS = 731;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
 interface RangePickerProps {
   preset: RangePreset;
   customStart: string;
   customEnd: string;
+  error?: string | null;
   onPresetChange: (preset: RangePreset) => void;
   onCustomStartChange: (value: string) => void;
   onCustomEndChange: (value: string) => void;
@@ -45,10 +50,31 @@ export function resolveRange(
   };
 }
 
+/** Returns a user-facing message when a custom range would be rejected by the API. */
+export function validateCustomRange(customStart: string, customEnd: string): string | null {
+  if (!customStart || !customEnd) {
+    return null;
+  }
+
+  const start = new Date(`${customStart}Z`).getTime();
+  const end = new Date(`${customEnd}Z`).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end)) {
+    return "Enter a valid start and end date.";
+  }
+  if (start > end) {
+    return "Start must be before end.";
+  }
+  if (end - start > MAX_RANGE_DAYS * ONE_DAY_MS) {
+    return `Range must not exceed ${MAX_RANGE_DAYS} days.`;
+  }
+  return null;
+}
+
 export default function RangePicker({
   preset,
   customStart,
   customEnd,
+  error,
   onPresetChange,
   onCustomStartChange,
   onCustomEndChange
@@ -94,6 +120,11 @@ export default function RangePicker({
           <span className="text-[10px] uppercase tracking-[0.2em] text-white/40 sm:ml-auto">
             UTC
           </span>
+          {error && (
+            <span role="alert" className="w-full text-xs text-red-300">
+              {error}
+            </span>
+          )}
         </div>
       )}
     </div>

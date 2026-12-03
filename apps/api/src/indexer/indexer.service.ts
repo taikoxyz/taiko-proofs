@@ -1,5 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { randomUUID } from "crypto";
+import type { Prisma } from "@prisma/client";
 import {
   decodeEventLog,
   type AbiEvent,
@@ -13,6 +14,7 @@ import { AppConfigService } from "../config/app-config.service";
 import { StatsService } from "../stats/stats.service";
 import { shastaInboxAbi } from "../chain/shastaInboxAbi";
 import { ShastaProofClassifierService } from "./shasta-proof-classifier.service";
+import type { ProofSystem, TeeVerifier } from "@taikoproofs/shared";
 
 const proposedEvent = shastaInboxAbi.find(
   (item) => item.type === "event" && item.name === "Proposed"
@@ -34,6 +36,35 @@ type ProposedLogArgs = {
   id: number | bigint;
   proposer: string;
   parentProposalHash: `0x${string}`;
+};
+
+// Interactive transaction bounds for rewriting one indexer chunk.
+const INDEXER_TX_MAX_WAIT_MS = 10_000;
+const INDEXER_TX_TIMEOUT_MS = 120_000;
+
+type PreparedProposal = {
+  proposalId: bigint;
+  proposedAt: Date;
+  proposedBlock: bigint;
+  proposedTxHash: string | null;
+  proposer: string;
+  parentProposalHash: string;
+};
+
+type PreparedProof = {
+  proposalId: bigint;
+  transitionProposedAt: Date;
+  transitionProposer: string;
+  actualProver: string;
+  provenAt: Date;
+  provenBlock: bigint;
+  proofTxHash: string;
+  verifierAddress: string;
+  proofSystems: ProofSystem[];
+  teeVerifiers: TeeVerifier[];
+  transitionParentHash: string | null;
+  transitionBlockHash: string;
+  transitionStateRoot: string | null;
 };
 
 type ProvedLogArgs = {
@@ -68,7 +99,15 @@ export class IndexerService {
         ? latestBlock - BigInt(this.config.confirmations)
         : latestBlock;
 
-    const startBlock = await this.resolveStartBlock(safeBlock);
+    // Only derive the fork start block on a fresh database: the binary search costs ~25 RPC calls
+    // and would otherwise run on every trigger, before the lock is taken.
+    // A cursor at or below the reorg buffer (e.g. an operator reset to 0 to re-index) falls back
+    // to the fork block, as before, instead of scanning from genesis.
+    const existingCursor = await this.getLastProcessedBlock();
+    const startBlock =
+      existingCursor !== null && existingCursor > BigInt(this.config.reorgBuffer)
+        ? existingCursor
+        : await this.resolveStartBlock(safeBlock);
     const lock = await this.acquireIndexingLock(startBlock);
     if (!lock) {
       this.logger.warn("Indexing already running; skipping this run.");
@@ -174,53 +213,69 @@ export class IndexerService {
   }
 
   private async processRange(fromBlock: bigint, toBlock: bigint): Promise<number> {
-    const rollbackStartedAt = Date.now();
-    const rollbackStats = await this.rollbackRange(fromBlock, toBlock);
-    this.logger.log(
-      `Range ${fromBlock} -> ${toBlock} rollback: ${rollbackStats.deleted} proposals deleted, ${rollbackStats.reverted} proofs reverted in ${this.formatDuration(
-        rollbackStartedAt
-      )}.`
-    );
-
-    const client = this.chain.getClient();
+    // Phase 1 (RPC only): fetch logs and resolve every timestamp, transaction and proof
+    // classification the range needs. Any RPC failure here leaves the database untouched.
     const proposedLogs = await this.fetchLogsWithTiming("Proposed", proposedEvent, fromBlock, toBlock);
     const provedLogs = await this.fetchLogsWithTiming("Proved", provedEvent, fromBlock, toBlock);
-    const blockTimestampCache = new Map<string, Date>();
 
-    const getBlockTimestamp = async (blockNumber: bigint) => {
-      const key = blockNumber.toString();
-      const cached = blockTimestampCache.get(key);
-      if (cached) {
-        return cached;
-      }
-
-      const block = await client.getBlock({ blockNumber });
-      const timestamp = new Date(Number(block.timestamp) * 1000);
-      blockTimestampCache.set(key, timestamp);
-      return timestamp;
-    };
-
-    const proposedStartedAt = Date.now();
+    const prepareStartedAt = Date.now();
+    const getBlockTimestamp = this.createBlockTimestampReader();
+    const proposals: PreparedProposal[] = [];
     for (const log of proposedLogs) {
-      await this.handleProposed(log, getBlockTimestamp);
+      const prepared = await this.prepareProposed(log, getBlockTimestamp);
+      if (prepared) {
+        proposals.push(prepared);
+      }
+    }
+    const proofs: PreparedProof[] = [];
+    for (const log of provedLogs) {
+      proofs.push(...(await this.prepareProved(log, getBlockTimestamp)));
     }
     this.logger.log(
-      `Range ${fromBlock} -> ${toBlock} handled ${proposedLogs.length} Proposed log(s) in ${this.formatDuration(
-        proposedStartedAt
+      `Range ${fromBlock} -> ${toBlock} prepared ${proposals.length} proposal(s) and ${proofs.length} proof(s) in ${this.formatDuration(
+        prepareStartedAt
       )}.`
     );
 
-    const provedStartedAt = Date.now();
-    for (const log of provedLogs) {
-      await this.handleProved(log, getBlockTimestamp);
-    }
+    // Phase 2 (DB only): roll back and rewrite the range atomically, so a failure part-way
+    // never leaves it deleted or reverted to "proposed".
+    const writeStartedAt = Date.now();
+    const rollbackStats = await this.prisma.$transaction(
+      async (tx) => {
+        const stats = await this.rollbackRange(tx, fromBlock, toBlock);
+        for (const proposal of proposals) {
+          await this.writeProposal(tx, proposal);
+        }
+        for (const proof of proofs) {
+          await this.writeProof(tx, proof);
+        }
+        return stats;
+      },
+      { maxWait: INDEXER_TX_MAX_WAIT_MS, timeout: INDEXER_TX_TIMEOUT_MS }
+    );
     this.logger.log(
-      `Range ${fromBlock} -> ${toBlock} handled ${provedLogs.length} Proved log(s) in ${this.formatDuration(
-        provedStartedAt
+      `Range ${fromBlock} -> ${toBlock} rewrite: ${rollbackStats.deleted} proposals deleted, ${rollbackStats.reverted} proofs reverted, ${proposals.length + proofs.length} row(s) written in ${this.formatDuration(
+        writeStartedAt
       )}.`
     );
 
     return proposedLogs.length + provedLogs.length;
+  }
+
+  private createBlockTimestampReader(): (blockNumber: bigint) => Promise<Date> {
+    const client = this.chain.getClient();
+    const cache = new Map<string, Date>();
+    return async (blockNumber: bigint) => {
+      const key = blockNumber.toString();
+      const cached = cache.get(key);
+      if (cached) {
+        return cached;
+      }
+      const block = await client.getBlock({ blockNumber });
+      const timestamp = new Date(Number(block.timestamp) * 1000);
+      cache.set(key, timestamp);
+      return timestamp;
+    };
   }
 
   private async resolveStartBlock(safeBlock: bigint): Promise<bigint> {
@@ -280,30 +335,11 @@ export class IndexerService {
   }
 
   private async rollbackRange(
+    tx: Prisma.TransactionClient,
     fromBlock: bigint,
     toBlock: bigint
   ): Promise<{ deleted: number; reverted: number }> {
-    const proposedInRange = await this.prisma.shastaProposal.findMany({
-      where: {
-        proposedBlock: {
-          gte: fromBlock,
-          lte: toBlock
-        }
-      },
-      select: { proposalId: true }
-    });
-
-    const provedInRange = await this.prisma.shastaProposal.findMany({
-      where: {
-        provenBlock: {
-          gte: fromBlock,
-          lte: toBlock
-        }
-      },
-      select: { proposalId: true }
-    });
-
-    await this.prisma.shastaProposal.updateMany({
+    const reverted = await tx.shastaProposal.updateMany({
       where: {
         provenBlock: {
           gte: fromBlock,
@@ -329,7 +365,7 @@ export class IndexerService {
       }
     });
 
-    await this.prisma.shastaProposal.deleteMany({
+    const deleted = await tx.shastaProposal.deleteMany({
       where: {
         proposedBlock: {
           gte: fromBlock,
@@ -338,18 +374,15 @@ export class IndexerService {
       }
     });
 
-    return {
-      deleted: proposedInRange.length,
-      reverted: provedInRange.length
-    };
+    return { deleted: deleted.count, reverted: reverted.count };
   }
 
-  private async handleProposed(
+  private async prepareProposed(
     log: Log,
     getBlockTimestamp: (blockNumber: bigint) => Promise<Date>
-  ) {
+  ): Promise<PreparedProposal | null> {
     if (!log.blockNumber) {
-      return;
+      return null;
     }
 
     const decoded = decodeEventLog({
@@ -361,36 +394,49 @@ export class IndexerService {
     const proposalId = BigInt(id);
 
     if (proposalId === 0n) {
-      return;
+      return null;
     }
 
-    await this.prisma.shastaProposal.upsert({
+    return {
+      proposalId,
+      proposedAt: await getBlockTimestamp(log.blockNumber),
+      proposedBlock: BigInt(log.blockNumber),
+      proposedTxHash: log.transactionHash ?? null,
+      proposer: proposer.toLowerCase(),
+      parentProposalHash
+    };
+  }
+
+  private async writeProposal(tx: Prisma.TransactionClient, proposal: PreparedProposal) {
+    const { proposalId, proposedAt, proposedBlock, proposedTxHash, proposer, parentProposalHash } =
+      proposal;
+    await tx.shastaProposal.upsert({
       where: { proposalId },
       create: {
         proposalId,
-        proposedAt: await getBlockTimestamp(log.blockNumber),
-        proposedBlock: BigInt(log.blockNumber),
-        proposedTxHash: log.transactionHash ?? null,
-        proposer: proposer.toLowerCase(),
+        proposedAt,
+        proposedBlock,
+        proposedTxHash,
+        proposer,
         parentProposalHash,
         status: "proposed"
       },
       update: {
-        proposedAt: await getBlockTimestamp(log.blockNumber),
-        proposedBlock: BigInt(log.blockNumber),
-        ...(log.transactionHash ? { proposedTxHash: log.transactionHash } : {}),
-        proposer: proposer.toLowerCase(),
+        proposedAt,
+        proposedBlock,
+        ...(proposedTxHash ? { proposedTxHash } : {}),
+        proposer,
         parentProposalHash
       }
     });
   }
 
-  private async handleProved(
+  private async prepareProved(
     log: Log,
     getBlockTimestamp: (blockNumber: bigint) => Promise<Date>
-  ) {
+  ): Promise<PreparedProof[]> {
     if (!log.blockNumber || !log.transactionHash) {
-      return;
+      return [];
     }
 
     const decoded = decodeEventLog({
@@ -409,7 +455,7 @@ export class IndexerService {
     const lastProposalId = BigInt(rawLastProposalId);
 
     if (lastProposalId < firstNewProposalId) {
-      return;
+      return [];
     }
 
     const tx = await this.chain.getClient().getTransaction({
@@ -417,10 +463,10 @@ export class IndexerService {
     });
     const submission = this.classifier.extractProofSubmission(tx.input as `0x${string}`);
     if (!submission) {
-      return;
+      return [];
     }
 
-    const proofVerifierAddress = await this.classifier.getProofVerifierAddress();
+    const verifierAddress = await this.classifier.getProofVerifierAddress();
     const normalizedActualProver = actualProver.toLowerCase();
     const normalizedCommittedProver = submission.commitment.actualProver.toLowerCase();
     if (normalizedCommittedProver !== normalizedActualProver) {
@@ -435,6 +481,7 @@ export class IndexerService {
     const provenAt = await getBlockTimestamp(log.blockNumber);
     const provenBlock = BigInt(log.blockNumber);
     const offset = Number(firstNewProposalId - firstProposalId);
+    const prepared: PreparedProof[] = [];
 
     for (let proposalId = firstNewProposalId; proposalId <= lastProposalId; proposalId += 1n) {
       const transitionIndex = offset + Number(proposalId - firstNewProposalId);
@@ -446,60 +493,59 @@ export class IndexerService {
         continue;
       }
 
-      const transitionParentHash =
-        transitionIndex === 0
-          ? submission.commitment.firstProposalParentBlockHash
-          : submission.commitment.transitions[transitionIndex - 1]?.blockHash ?? null;
-      const transitionStateRoot =
-        proposalId === lastProposalId ? submission.commitment.endStateRoot : null;
-      const existing = await this.prisma.shastaProposal.findUnique({
-        where: { proposalId }
-      });
-
-      await this.prisma.shastaProposal.upsert({
-        where: { proposalId },
-        create: {
-          proposalId,
-          proposedAt: new Date(Number(transition.timestamp) * 1000),
-          proposedBlock: provenBlock,
-          proposedTxHash: null,
-          proposer: existing?.proposer ?? transition.proposer.toLowerCase(),
-          parentProposalHash: existing?.parentProposalHash ?? null,
-          actualProver: normalizedActualProver,
-          provenAt,
-          provenBlock,
-          proofTxHash: log.transactionHash,
-          verifierAddress: proofVerifierAddress,
-          proofSystems,
-          teeVerifiers,
-          verifiedAt: provenAt,
-          verifiedBlock: provenBlock,
-          verifiedTxHash: log.transactionHash,
-          status: "verified",
-          transitionParentHash,
-          transitionBlockHash: transition.blockHash,
-          transitionStateRoot,
-          isContested: false
-        },
-        update: {
-          actualProver: normalizedActualProver,
-          provenAt,
-          provenBlock,
-          proofTxHash: log.transactionHash,
-          verifierAddress: proofVerifierAddress,
-          proofSystems: { set: proofSystems },
-          teeVerifiers: { set: teeVerifiers },
-          verifiedAt: provenAt,
-          verifiedBlock: provenBlock,
-          verifiedTxHash: log.transactionHash,
-          status: "verified",
-          transitionParentHash,
-          transitionBlockHash: transition.blockHash,
-          transitionStateRoot,
-          isContested: false
-        }
+      prepared.push({
+        proposalId,
+        transitionProposedAt: new Date(Number(transition.timestamp) * 1000),
+        transitionProposer: transition.proposer.toLowerCase(),
+        actualProver: normalizedActualProver,
+        provenAt,
+        provenBlock,
+        proofTxHash: log.transactionHash,
+        verifierAddress,
+        proofSystems,
+        teeVerifiers,
+        transitionParentHash:
+          transitionIndex === 0
+            ? submission.commitment.firstProposalParentBlockHash
+            : submission.commitment.transitions[transitionIndex - 1]?.blockHash ?? null,
+        transitionBlockHash: transition.blockHash,
+        transitionStateRoot:
+          proposalId === lastProposalId ? submission.commitment.endStateRoot : null
       });
     }
+
+    return prepared;
+  }
+
+  private async writeProof(tx: Prisma.TransactionClient, proof: PreparedProof) {
+    const { proposalId, transitionProposedAt, transitionProposer, ...proofFields } = proof;
+    const verifiedFields = {
+      ...proofFields,
+      verifiedAt: proof.provenAt,
+      verifiedBlock: proof.provenBlock,
+      verifiedTxHash: proof.proofTxHash,
+      status: "verified" as const,
+      isContested: false
+    };
+
+    await tx.shastaProposal.upsert({
+      where: { proposalId },
+      create: {
+        proposalId,
+        proposedAt: transitionProposedAt,
+        proposedBlock: proof.provenBlock,
+        proposedTxHash: null,
+        // Only reached when no Proposed row exists, so the transition is the only source.
+        proposer: transitionProposer,
+        parentProposalHash: null,
+        ...verifiedFields
+      },
+      update: {
+        ...verifiedFields,
+        proofSystems: { set: proof.proofSystems },
+        teeVerifiers: { set: proof.teeVerifiers }
+      }
+    });
   }
 
   private async getLogsSafe(
@@ -695,6 +741,15 @@ export class IndexerService {
 
   private async sleep(ms: number) {
     await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async getLastProcessedBlock(): Promise<bigint | null> {
+    const state = await this.prisma.shastaIndexingState.findUnique({
+      where: { chainId: this.config.chainId },
+      select: { lastProcessedBlock: true }
+    });
+
+    return state?.lastProcessedBlock ?? null;
   }
 
   private async acquireIndexingLock(
