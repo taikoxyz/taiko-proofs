@@ -54,9 +54,39 @@
   - `VERCEL_ORG_ID`
   - `VERCEL_PROJECT_ID_TAIKOPROOFS`
   - `VERCEL_PROJECT_ID_TAIKOPROOFS_API`
-- For Prisma migrations via `.github/workflows/db-migrate.yml`, set GitHub Environment `Production – taiko-proofs-api` secrets:
-  - `DATABASE_URL`
-  - `DIRECT_URL`
+- Prisma migrations (`.github/workflows/db-migrate.yml`) need no database secret: the job authenticates to
+  GCP with Workload Identity Federation as `taikoproofs-migrate@evmchain.iam.gserviceaccount.com` and runs
+  `prisma migrate deploy` through the Cloud SQL Auth Proxy with IAM login (`--auto-iam-authn`). The
+  identity only accepts this workflow on `main`.
+
+### Database access (Cloud SQL `evmchain:us-east4:taikoproofs-postgres`)
+- The API connects through the Cloud SQL Node.js connector and logs in as an IAM database user; there is no
+  database password. Vercel OIDC (team issuer) is exchanged for a GCP service account via Workload Identity
+  Federation (pool `vercel-taikoproofs`, provider `vercel`). Identities and grants live in
+  `taiko-infra-mono` (`terraform/evmchain/iam`, `terraform/evmchain/data`).
+- Vercel env for `taikoproofs-api`:
+
+  | Variable | Production | Preview |
+  |---|---|---|
+  | `CLOUD_SQL_INSTANCE` | `evmchain:us-east4:taikoproofs-postgres` | same |
+  | `DB_IAM_USER` | `taikoproofs-api@evmchain.iam` | `taikoproofs-api-preview@evmchain.iam` (read-only) |
+  | `GCP_PROJECT_NUMBER` | `790288402401` | same |
+  | `GCP_WORKLOAD_IDENTITY_POOL_ID` | `vercel-taikoproofs` | same |
+  | `GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID` | `vercel` | same |
+  | `GCP_SERVICE_ACCOUNT_EMAIL` | `taikoproofs-api@evmchain.iam.gserviceaccount.com` | `taikoproofs-api-preview@evmchain.iam.gserviceaccount.com` |
+  | `DATABASE_URL`, `DIRECT_URL` | unused while `CLOUD_SQL_INSTANCE` is set; keep the real value until the cutover is finished (see below) | same |
+
+- Prisma 5 still requires `DATABASE_URL` to be set, but ignores it for queries when `CLOUD_SQL_INSTANCE` is set.
+  Keep the real (password) value, for the interim role `taikoproofs_app`, in Vercel until the cutover is
+  finished: then rollback is just unsetting `CLOUD_SQL_INSTANCE` and redeploying, and a deploy of older code
+  (e.g. another PR merging first) still works.
+- Finishing the cutover, in this order: confirm only IAM users log in (Cloud SQL `connection authorized` logs),
+  `ALTER ROLE taikoproofs_app NOLOGIN` (`taikoproofs` itself is already `NOLOGIN`), close the network
+  (Terraform), then replace `DATABASE_URL`/`DIRECT_URL` with a password-free placeholder such as
+  `postgresql://iam@localhost/taikoproofs` and delete the GitHub environment secrets of the same name. After
+  this, rolling back means re-enabling the role, setting a new password and restoring the network first.
+- Manual access: `cloud-sql-proxy --auto-iam-authn evmchain:us-east4:taikoproofs-postgres` with your own IAM
+  user, or `gcloud sql connect`.
 
 ## Proof classification
 - Live Shasta proof classification does not rely on a local verifier mapping file.

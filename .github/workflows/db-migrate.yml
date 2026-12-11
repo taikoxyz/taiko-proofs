@@ -11,17 +11,54 @@ concurrency:
   group: db-migrations
   cancel-in-progress: false
 
+# id-token: the GitHub OIDC token is exchanged (Workload Identity Federation) for the
+# taikoproofs-migrate service account. No database password is involved: the Cloud SQL
+# Auth Proxy logs in as that account's IAM database user (--auto-iam-authn).
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  CLOUD_SQL_PROXY_VERSION: v2.28.2
+  CLOUD_SQL_PROXY_SHA256: e7270ee200aa080fe75f435bc2ccea45b018b5a68c9540f4e8c4b312e767cf48
+  CLOUD_SQL_INSTANCE: evmchain:us-east4:taikoproofs-postgres
+
 jobs:
   migrate:
+    # The Workload Identity provider only accepts this workflow on refs/heads/main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: "Production – taiko-proofs-api"
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      DIRECT_URL: ${{ secrets.DIRECT_URL }}
+      # The proxy listens on localhost and handles TLS and the IAM token itself.
+      DATABASE_URL: postgresql://taikoproofs-migrate%40evmchain.iam@127.0.0.1:5432/taikoproofs?sslmode=disable
+      DIRECT_URL: postgresql://taikoproofs-migrate%40evmchain.iam@127.0.0.1:5432/taikoproofs?sslmode=disable
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/790288402401/locations/global/workloadIdentityPools/github-taikoproofs-migrate/providers/github
+          service_account: taikoproofs-migrate@evmchain.iam.gserviceaccount.com
+      - name: Start Cloud SQL Auth Proxy
+        run: |
+          curl -sSfL -o cloud-sql-proxy \
+            "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/${CLOUD_SQL_PROXY_VERSION}/cloud-sql-proxy.linux.amd64"
+          echo "${CLOUD_SQL_PROXY_SHA256}  cloud-sql-proxy" | sha256sum --check --strict
+          chmod +x cloud-sql-proxy
+          ./cloud-sql-proxy --auto-iam-authn --address 127.0.0.1 --port 5432 "${CLOUD_SQL_INSTANCE}" \
+            > cloud-sql-proxy.log 2>&1 &
+          for _ in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/5432) 2>/dev/null; then
+              echo "proxy ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat cloud-sql-proxy.log
+          exit 1
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -36,3 +73,6 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Run Prisma migrations
         run: pnpm --filter @taikoproofs/api exec prisma migrate deploy
+      - name: Proxy log
+        if: always()
+        run: cat cloud-sql-proxy.log || true
