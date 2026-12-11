@@ -120,6 +120,34 @@ describe("createCloudSqlPool", () => {
     await expect(cloudSql.ensureFresh(START + LIFETIME - 60_000)).rejects.toThrow("login failed");
   });
 
+  it("abandons a stalled renewal so the next request starts a new one", async () => {
+    const cloudSql = await createCloudSqlPool(CONFIG);
+    let release: (value: unknown) => void = () => undefined;
+    getOptionsBehaviour = (tag) =>
+      tag === "connector-2"
+        ? new Promise((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve({ stream: () => `${tag}-socket` });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const stalled = cloudSql.ensureFresh(RENEW_AT);
+    await jest.advanceTimersByTimeAsync(15_000);
+    await expect(stalled).resolves.toBeUndefined();
+    expect(asMock(cloudSql.pool).options.stream()).toBe("connector-1-socket");
+
+    await cloudSql.ensureFresh(RENEW_AT);
+    expect(connectors).toHaveLength(3);
+    expect(asMock(cloudSql.pool).options.stream()).toBe("connector-3-socket");
+
+    // The abandoned attempt finishing late must not replace the newer connector.
+    release({ stream: () => "connector-2-socket" });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(asMock(cloudSql.pool).options.stream()).toBe("connector-3-socket");
+    expect(connectors[1].close).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
   it("does not close the connector when loading its options fails", async () => {
     getOptionsBehaviour = () => Promise.reject(new Error("sts denied"));
     await expect(createCloudSqlPool(CONFIG)).rejects.toThrow("sts denied");

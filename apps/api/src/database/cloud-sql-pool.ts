@@ -156,11 +156,28 @@ export async function createCloudSqlPool(config: CloudSqlConfig): Promise<CloudS
     });
   });
 
-  const rebuild = async () => {
-    const next = await loadConnector(config);
-    const retired = current;
-    current = next;
-    setTimeout(() => retired.connector.close(), RETIRED_CONNECTOR_CLOSE_DELAY_MS).unref();
+  // Each rebuild attempt gets a generation number. An attempt that timed out is abandoned: the
+  // next request starts a new one, and if the abandoned attempt finishes later, its connector is
+  // closed instead of replacing a newer one.
+  let generation = 0;
+  const startRebuild = (): Promise<void> => {
+    const attemptGeneration = ++generation;
+    const attempt = loadConnector(config).then((next) => {
+      if (attemptGeneration !== generation) {
+        next.connector.close();
+        return;
+      }
+      const retired = current;
+      current = next;
+      setTimeout(() => retired.connector.close(), RETIRED_CONNECTOR_CLOSE_DELAY_MS).unref();
+    });
+    const tracked: Promise<void> = attempt.finally(() => {
+      if (rebuilding === tracked) {
+        rebuilding = null;
+      }
+    });
+    rebuilding = tracked;
+    return tracked;
   };
 
   return {
@@ -170,12 +187,15 @@ export async function createCloudSqlPool(config: CloudSqlConfig): Promise<CloudS
         return;
       }
       // Concurrent requests share one rebuild.
-      rebuilding ??= rebuild().finally(() => {
-        rebuilding = null;
-      });
+      const attempt = rebuilding ?? startRebuild();
       try {
-        await withTimeout(rebuilding, REBUILD_TIMEOUT_MS, "Cloud SQL connector rebuild timed out");
+        await withTimeout(attempt, REBUILD_TIMEOUT_MS, "Cloud SQL connector rebuild timed out");
       } catch (error) {
+        if (rebuilding === attempt) {
+          // Abandon a stalled or failed attempt so the next request can start a fresh one.
+          rebuilding = null;
+          generation++;
+        }
         if (nowMs < current.expiresAtMs - HARD_EXPIRY_MARGIN_MS) {
           // The current credentials are still good; serve with them and retry next request.
           console.warn("[cloud-sql] connector rebuild failed; keeping the current one", error);
