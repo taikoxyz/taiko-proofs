@@ -1,6 +1,8 @@
 generator client {
   provider      = "prisma-client-js"
   binaryTargets = ["native", "rhel-openssl-3.0.x"]
+  // The API connects through the Cloud SQL connector via @prisma/adapter-pg (IAM login).
+  previewFeatures = ["driverAdapters"]
 }
 
 datasource db {

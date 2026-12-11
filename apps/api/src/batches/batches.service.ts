@@ -147,7 +147,21 @@ export class BatchesService {
     const combinedRecordsSql = combinedProtocolRecordsSql;
     const listQuery = Prisma.sql`
       WITH combined AS (${combinedRecordsSql})
-      SELECT *
+      SELECT
+        "protocol",
+        "recordKey",
+        "batchId",
+        "proposer",
+        "status",
+        -- Cast in the projection only (filters keep the enum array and its GIN index): the pg
+        -- driver adapter returns an enum array as its raw '{TEE,SP1}' text, a text[] as an array.
+        "proofSystems"::text[] AS "proofSystems",
+        "teeVerifiers",
+        "proposedAt",
+        "provenAt",
+        "verifiedAt",
+        "isContested",
+        "isLegacy"
       FROM combined
       ${whereClause}
       ORDER BY ${dateColumn} DESC NULLS LAST, "batchId"::bigint DESC, "protocol" ASC
