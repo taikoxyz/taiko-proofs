@@ -77,13 +77,14 @@
   | `DATABASE_URL`, `DIRECT_URL` | unused while `CLOUD_SQL_INSTANCE` is set; keep the real value until the cutover is finished (see below) | same |
 
 - Prisma 5 still requires `DATABASE_URL` to be set, but ignores it for queries when `CLOUD_SQL_INSTANCE` is set.
-  Keep the real (password) value in Vercel until the cutover is finished: then rollback is just unsetting
-  `CLOUD_SQL_INSTANCE` and redeploying, and a deploy of older code (e.g. another PR merging first) still works.
+  Keep the real (password) value, for the interim role `taikoproofs_app`, in Vercel until the cutover is
+  finished: then rollback is just unsetting `CLOUD_SQL_INSTANCE` and redeploying, and a deploy of older code
+  (e.g. another PR merging first) still works.
 - Finishing the cutover, in this order: confirm only IAM users log in (Cloud SQL `connection authorized` logs),
-  `ALTER ROLE taikoproofs NOLOGIN`, close the network (Terraform), then replace `DATABASE_URL`/`DIRECT_URL`
-  with a password-free placeholder such as `postgresql://iam@localhost/taikoproofs` and delete the GitHub
-  environment secrets of the same name. After this, rolling back means re-enabling the role, setting a new
-  password and restoring the network first.
+  `ALTER ROLE taikoproofs_app NOLOGIN` (`taikoproofs` itself is already `NOLOGIN`), close the network
+  (Terraform), then replace `DATABASE_URL`/`DIRECT_URL` with a password-free placeholder such as
+  `postgresql://iam@localhost/taikoproofs` and delete the GitHub environment secrets of the same name. After
+  this, rolling back means re-enabling the role, setting a new password and restoring the network first.
 - Manual access: `cloud-sql-proxy --auto-iam-authn evmchain:us-east4:taikoproofs-postgres` with your own IAM
   user, or `gcloud sql connect`.
 
