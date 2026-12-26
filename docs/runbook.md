@@ -44,16 +44,9 @@
   - Set `A api.proofs.taiko.xyz 76.76.21.21`
 - Note: We have SSO protection enabled for `*.vercel.app`, so custom domains are the intended public entrypoints.
 
-### GitHub Actions deploy (optional)
-- Preview + production deploy workflows:
-  - `.github/workflows/vercel--preview.yml`
-  - `.github/workflows/vercel--production.yml`
-  - Uses `.github/workflows/repo--vercel-deploy.yml` (Vercel CLI `build` + `deploy --prebuilt`).
-- Required GitHub repo secrets:
-  - `VERCEL_TOKEN`
-  - `VERCEL_ORG_ID`
-  - `VERCEL_PROJECT_ID_TAIKOPROOFS`
-  - `VERCEL_PROJECT_ID_TAIKOPROOFS_API`
+### Deploys
+- Both Vercel projects are connected to this repository. Vercel deploys each push to `main` to production and
+  each push to another branch as a preview. No Vercel token is stored in GitHub.
 - Prisma migrations (`.github/workflows/db-migrate.yml`) need no database secret: the job authenticates to
   GCP with Workload Identity Federation as `taikoproofs-migrate@evmchain.iam.gserviceaccount.com` and runs
   `prisma migrate deploy` through the Cloud SQL Auth Proxy with IAM login (`--auto-iam-authn`). The
